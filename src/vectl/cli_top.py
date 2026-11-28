@@ -6,6 +6,7 @@ import os
 import select
 import sys
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime
 from io import StringIO
@@ -13,11 +14,14 @@ from pathlib import Path
 from typing import Any
 
 try:
-    import termios
-    import tty
+    import termios as _termios
+    import tty as _tty
 except ImportError:  # pragma: no cover - POSIX-only q-key support
     termios = None
     tty = None
+else:
+    termios = _termios
+    tty = _tty
 
 from returns.result import Result, Success
 from rich import box
@@ -43,6 +47,9 @@ _DEFAULT_OUT = out
 
 _TOP_DEBOUNCE_MS = 750
 _TOP_POLL_DELAY_MS = 10_000
+_TOP_WATCHER_GRACE_SECONDS = 2.0
+_TOP_WATCHER_RECREATE_COOLDOWN_SECONDS = 30.0
+_TOP_RELOAD_ERROR = "Last reload failed; keeping previous view and retrying."
 _TOP_FIXED_ROW_ALLOWANCE = 14
 _TOP_MIN_PHASE_ROWS = 1
 
@@ -53,6 +60,34 @@ class _BorderlessPanel(Panel):
     # @shell_orchestration: Rich rendering protocol yields segments, not a Result.
     def __rich_console__(self, console, options):
         yield from console.render(self.renderable, options.update(width=self.width))
+
+
+_FileSignature = tuple[bool, int | None, int | None, int | None, int | None]
+_TopSignature = tuple[_FileSignature, _FileSignature]
+
+
+# @invar:allow shell_result: clock injection uses the time.monotonic float interface.
+def _monotonic() -> float:
+    return time.monotonic()
+
+
+def _stat_signature(path: Path) -> Result[_FileSignature, str]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return Success((False, None, None, None, None))
+    return Success((True, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size))
+
+
+def _top_message(
+    reload_error: str | None, watcher_degraded: bool, platform: str
+) -> Result[str | None, str]:
+    if reload_error is not None:
+        return Success(reload_error)
+    if not watcher_degraded:
+        return Success(None)
+    hint = " (fseventsd stalled?)" if platform == "darwin" else ""
+    return Success(f"! File watcher missed updates{hint}; using stat fallback.")
 
 
 def _now_label() -> Result[str, str]:
@@ -67,10 +102,10 @@ def _terminal_size() -> Result[tuple[int, int], str]:
         return Success((size.width, size.height))
     for stream in (sys.stdout, sys.stderr, sys.stdin):
         try:
-            size = os.get_terminal_size(stream.fileno())
+            stream_size = os.get_terminal_size(stream.fileno())
         except (OSError, ValueError, AttributeError):
             continue
-        return Success((size.columns, size.lines))
+        return Success((stream_size.columns, stream_size.lines))
     size = out.size
     return Success((size.width, size.height))
 
@@ -265,7 +300,7 @@ def _build_top_phase_table(
                 index += 1
             completed = all(ph.status == PhaseStatus.DONE for ph in plan.phases[start:index])
             label = f"{index - start} {'completed ' if completed else ''}phases folded"
-            cells = (
+            cells: list[str | Text] = (
                 [Text(f"… {label}", style="dim"), ""]
                 if narrow
                 else [
@@ -446,18 +481,41 @@ def build_top_renderable(
             return Success(panel)
 
 
-def _load_top_state(plan_path: Path | None) -> Result[tuple[Plan, Path, PlanAuthority], str]:
+def _load_top_frame(
+    plan_path: Path | None, message: str | None
+) -> Result[tuple[Plan, Path, PlanAuthority, _TopSignature, str, Panel], str]:
     resolved_plan_path = resolve_plan_path(plan_path)
-    plan, _ = load_plan_definition(resolved_plan_path)
+    # Sample each file before its read so a concurrent write is not acknowledged unseen.
+    plan_signature = _stat_signature(resolved_plan_path).unwrap()
+    definition = load_plan_definition(resolved_plan_path)
+    plan, _ = definition.unwrap() if isinstance(definition, Result) else definition
     authority = authority_for_plan_path(resolved_plan_path)
-    return Success((plan, resolved_plan_path, authority))
+    last_updated = _now_label().unwrap()
+    claims_signature = _stat_signature(authority.claims_path).unwrap()
+    panel = build_top_renderable(
+        plan,
+        resolved_plan_path,
+        last_updated=last_updated,
+        message=message,
+        branch=authority.branch,
+        claims_path=authority.claims_path,
+    ).unwrap()
+    return Success(
+        (
+            plan,
+            resolved_plan_path,
+            authority,
+            (plan_signature, claims_signature),
+            last_updated,
+            panel,
+        )
+    )
 
 
 # @shell_orchestration: live CLI loop coordinates filesystem watch, reads, and rendering.
 # @shell_complexity: Live, watchfiles, reload recovery, and quit-key cleanup share lifecycle.
 def run_top(plan_path: Path | None = None) -> None:
     """Run the live ``vectl top`` panel until interrupted."""
-    plan, resolved_plan_path, authority = _load_top_state(plan_path).unwrap()
     if out is _DEFAULT_OUT:
         # Rich caches dimensions at construction and also consults its environment on each render.
         # Use a console-local environment so Live follows resizes without changing os.environ.
@@ -470,18 +528,16 @@ def run_top(plan_path: Path | None = None) -> None:
     quit_thread = _start_quit_key_listener(stop_event).unwrap()
     try:
         terminal_size = _terminal_size().unwrap()
-        last_updated = _now_label().unwrap()
-        message = None
+        plan, resolved_plan_path, authority, loaded_signature, last_updated, panel = (
+            _load_top_frame(plan_path, None).unwrap()
+        )
+        reload_error: str | None = None
+        watcher_degraded = False
+        pending_stat_since: float | None = None
+        last_watcher_recreate: float | None = None
         out.clear()
         with Live(
-            build_top_renderable(
-                plan,
-                resolved_plan_path,
-                last_updated=last_updated,
-                message=message,
-                branch=authority.branch,
-                claims_path=authority.claims_path,
-            ).unwrap(),
+            panel,
             console=out,
             auto_refresh=False,
             transient=False,
@@ -507,35 +563,80 @@ def run_top(plan_path: Path | None = None) -> None:
                         if stop_event.is_set():
                             break
                         current_size = _terminal_size().unwrap()
-                        if batch or message is not None:
+                        reload = bool(batch) or reload_error is not None
+                        recreate_watcher = False
+                        if batch:
+                            pending_stat_since = None
+                            watcher_degraded = False
+                        elif reload_error is None:
+                            current_signature = (
+                                _stat_signature(resolved_plan_path).unwrap(),
+                                _stat_signature(authority.claims_path).unwrap(),
+                            )
+                            current_watch_roots = _watch_roots(
+                                resolved_plan_path, authority.claims_path
+                            ).unwrap()
+                            if current_signature == loaded_signature:
+                                pending_stat_since = None
+                                if (
+                                    current_size == terminal_size
+                                    and current_watch_roots == watch_roots
+                                ):
+                                    continue
+                            elif current_watch_roots != watch_roots:
+                                # Coverage changed; the old watcher may never have seen this file.
+                                pending_stat_since = None
+                                reload = True
+                            else:
+                                now = _monotonic()
+                                if pending_stat_since is None:
+                                    pending_stat_since = now
+                                if now - pending_stat_since >= _TOP_WATCHER_GRACE_SECONDS:
+                                    pending_stat_since = None
+                                    watcher_degraded = True
+                                    reload = True
+                                    if (
+                                        last_watcher_recreate is None
+                                        or now - last_watcher_recreate
+                                        >= _TOP_WATCHER_RECREATE_COOLDOWN_SECONDS
+                                    ):
+                                        last_watcher_recreate = now
+                                        recreate_watcher = True
+                                elif current_size == terminal_size:
+                                    continue
+                        if reload:
                             try:
-                                candidate = _load_top_state(plan_path).unwrap()
-                                plan, resolved_plan_path, authority = candidate
-                                message = None
-                                last_updated = _now_label().unwrap()
+                                message = _top_message(
+                                    None, watcher_degraded, sys.platform
+                                ).unwrap()
+                                (
+                                    plan,
+                                    resolved_plan_path,
+                                    authority,
+                                    loaded_signature,
+                                    last_updated,
+                                    panel,
+                                ) = _load_top_frame(plan_path, message).unwrap()
+                                reload_error = None
                             except (PlanIOError, PlanError, OSError):
-                                message = "Last reload failed; keeping previous view and retrying."
-                        elif current_size == terminal_size:
-                            if (
-                                watch_roots
-                                == _watch_roots(resolved_plan_path, authority.claims_path).unwrap()
-                            ):
-                                continue
-                        terminal_size = current_size
-                        out.clear()
-                        live.update(
-                            build_top_renderable(
+                                reload_error = _TOP_RELOAD_ERROR
+                        if not reload or reload_error is not None:
+                            panel = build_top_renderable(
                                 plan,
                                 resolved_plan_path,
                                 last_updated=last_updated,
-                                message=message,
+                                message=_top_message(
+                                    reload_error, watcher_degraded, sys.platform
+                                ).unwrap(),
                                 branch=authority.branch,
                                 claims_path=authority.claims_path,
-                            ).unwrap(),
-                            refresh=True,
-                        )
+                            ).unwrap()
+                        terminal_size = current_size
+                        out.clear()
+                        live.update(panel, refresh=True)
                         if (
-                            watched_files != {resolved_plan_path, authority.claims_path}
+                            recreate_watcher
+                            or watched_files != {resolved_plan_path, authority.claims_path}
                             or watch_roots
                             != _watch_roots(resolved_plan_path, authority.claims_path).unwrap()
                         ):

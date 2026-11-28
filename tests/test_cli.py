@@ -9,6 +9,7 @@ import subprocess as sp
 import threading
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -1572,6 +1573,260 @@ class TestTop:
             cli_top.run_top(plan_file)
         assert stop_events[0].is_set()
         assert joins == [0.5]
+
+    @staticmethod
+    def _panel_text(panel, width: int = 80) -> str:
+        buffer = StringIO()
+        Console(file=buffer, width=width, color_system=None).print(panel)
+        return buffer.getvalue()
+
+    @pytest.fixture
+    def write_ghost_claim(self, plan_file: Path):
+        from vectl.plan_path import authority_for_plan_path
+
+        authority = authority_for_plan_path(plan_file)
+        authority.claims_path.parent.mkdir(parents=True, exist_ok=True)
+
+        def write() -> None:
+            entry = ClaimEntry(
+                step_id="s1",
+                branch=authority.branch,
+                agent="ghost",
+                claimed_at="2026-01-01T00:00:00Z",
+            )
+            save_claims({f"{authority.branch}:s1": entry}, authority.claims_path)
+
+        return write
+
+    def test_missed_plan_and_claim_updates_refresh_with_throttled_watcher_restart(
+        self, plan_file: Path, monkeypatch: pytest.MonkeyPatch, live_panels, write_ghost_claim
+    ) -> None:
+        import vectl.cli_top as cli_top
+
+        now = 0.0
+        opened, closed = [], []
+        warning = "! File watcher missed updates; using stat fallback."
+
+        def events(*paths, **kwargs):
+            nonlocal now
+            generation = len(opened)
+            opened.append(paths)
+            try:
+                if generation == 0:
+                    replacement = plan_file.with_suffix(".new")
+                    replacement.write_bytes(
+                        plan_file.read_bytes().replace(b"test-project", b"new--project")
+                    )
+                    # Same size and mtime: an atomic replacement still changes the inode.
+                    before = plan_file.stat()
+                    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                    replacement.replace(plan_file)
+                    yield set()
+                    now = 1.99
+                    yield set()
+                    assert len(live_panels) == 1
+                    assert "Plan: test-project" in self._panel_text(live_panels[-1])
+                    now = 2.0
+                    yield set()
+                    pytest.fail("confirmed miss did not recreate the watcher")
+                elif generation == 1:
+                    assert closed == [0]
+                    output = self._panel_text(live_panels[-1])
+                    assert "Plan: new--project" in output and warning in output
+                    before = len(live_panels)
+                    yield set()
+                    assert len(live_panels) == before  # Warning alone is not a retry trigger.
+
+                    write_ghost_claim()
+                    now = 3.0
+                    yield set()
+                    assert len(live_panels) == before
+                    now = 5.0
+                    yield set()
+                    output = self._panel_text(live_panels[-1])
+                    assert "Ghost claims" in output and warning in output
+                    assert len(opened) == 2
+                    yield {(cli_top.Change.modified, str(plan_file))}
+                    assert warning not in self._panel_text(live_panels[-1])
+                else:
+                    pytest.fail("watcher was recreated during cooldown")
+            finally:
+                closed.append(generation)
+
+        monkeypatch.setattr(
+            cli_top, "sys", SimpleNamespace(platform="linux", stdin=cli_top.sys.stdin)
+        )
+        monkeypatch.setattr(cli_top, "_monotonic", lambda: now)
+        monkeypatch.setattr(cli_top, "watch", events)
+        cli_top.run_top(plan_file)
+
+        assert len(live_panels) == 4
+        assert len(opened) == 2 and opened[0] == opened[1]
+        assert closed == [0, 1]
+
+    def test_debounced_event_within_grace_does_not_degrade_watcher(
+        self, plan_file: Path, monkeypatch: pytest.MonkeyPatch, live_panels
+    ) -> None:
+        import vectl.cli_top as cli_top
+
+        now = 0.0
+        opened = []
+
+        def events(*paths, **kwargs):
+            nonlocal now
+            opened.append(paths)
+            assert len(opened) == 1
+            plan_file.write_bytes(
+                plan_file.read_bytes().replace(b"test-project", b"debounced-project")
+            )
+            yield set()
+            assert len(live_panels) == 1
+            now = 1.25
+            yield {(cli_top.Change.modified, str(plan_file))}
+            now = 3.0
+            yield set()
+
+        monkeypatch.setattr(cli_top, "_monotonic", lambda: now)
+        monkeypatch.setattr(cli_top, "watch", events)
+        cli_top.run_top(plan_file)
+
+        assert len(live_panels) == 2
+        assert "Plan: debounced-project" in self._panel_text(live_panels[-1])
+        assert all("! File watcher" not in self._panel_text(panel) for panel in live_panels)
+
+    @pytest.mark.parametrize("width,height", [(36, 8), (80, 24)])
+    def test_degraded_warning_fits_viewport(
+        self, plan_file: Path, monkeypatch: pytest.MonkeyPatch, live_panels, width: int, height: int
+    ) -> None:
+        from rich.cells import cell_len
+
+        import vectl.cli_top as cli_top
+
+        now = 0.0
+        opened = []
+
+        def events(*paths, **kwargs):
+            nonlocal now
+            opened.append(paths)
+            if len(opened) == 1:
+                plan_file.write_bytes(
+                    plan_file.read_bytes().replace(b"test-project", b"missed-update")
+                )
+                yield set()
+                now = 2.0
+                yield set()
+
+        monkeypatch.setattr(
+            cli_top, "sys", SimpleNamespace(platform="darwin", stdin=cli_top.sys.stdin)
+        )
+        monkeypatch.setattr(cli_top, "out", Console(file=StringIO(), width=width, height=height))
+        monkeypatch.setattr(cli_top, "_monotonic", lambda: now)
+        monkeypatch.setattr(cli_top, "watch", events)
+        cli_top.run_top(plan_file)
+
+        assert len(live_panels) == 2
+        output = self._panel_text(live_panels[-1], width)
+        lines = output.splitlines()
+        assert len(lines) <= height
+        assert all(cell_len(line) <= width for line in lines)
+        assert "⚠" not in output
+        assert "! File watcher missed updates" in output
+        if width == 80:
+            assert (
+                "! File watcher missed updates (fseventsd stalled?); using stat fallback." in output
+            )
+
+    def test_stat_reload_failure_takes_precedence_until_retry_succeeds(
+        self, plan_file: Path, monkeypatch: pytest.MonkeyPatch, live_panels
+    ) -> None:
+        import vectl.cli_top as cli_top
+
+        now = 0.0
+        opened = []
+        valid = plan_file.read_bytes()
+        reload_error = "Last reload failed; keeping previous view and retrying."
+        warning_prefix = "! File watcher missed updates"
+
+        def events(*paths, **kwargs):
+            nonlocal now
+            opened.append(paths)
+            if len(opened) == 1:
+                plan_file.write_text("invalid: [")
+                yield set()
+                now = 2.0
+                yield set()
+                pytest.fail("watcher must be recreated even if the stat reload failed")
+            assert len(opened) == 2
+            output = self._panel_text(live_panels[-1])
+            assert "Plan: test-project" in output
+            assert reload_error in output and warning_prefix not in output
+
+            plan_file.write_bytes(valid.replace(b"test-project", b"recovered-project"))
+            yield set()  # No elapsed time; failed reloads do not wait for another grace window.
+            output = self._panel_text(live_panels[-1])
+            assert "Plan: recovered-project" in output
+            assert warning_prefix in output and reload_error not in output
+            yield {(cli_top.Change.modified, str(plan_file))}
+            assert warning_prefix not in self._panel_text(live_panels[-1])
+
+        monkeypatch.setattr(cli_top, "_monotonic", lambda: now)
+        monkeypatch.setattr(cli_top, "watch", events)
+        cli_top.run_top(plan_file)
+        assert len(live_panels) == 4
+
+    @pytest.mark.parametrize("racing_file", ["plan", "claims"])
+    def test_stat_fallback_detects_write_during_reload(
+        self,
+        plan_file: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        live_panels,
+        write_ghost_claim,
+        racing_file: str,
+    ) -> None:
+        import vectl.cli_top as cli_top
+
+        now = 0.0
+        race = False
+        opened = []
+        load = cli_top.load_plan_definition
+        diagnostics = cli_top._diagnostics
+        updated_text = "Plan: racing-project" if racing_file == "plan" else "Ghost claims"
+
+        def load_then_write(path):
+            definition = load(path)
+            if race:
+                path.write_bytes(path.read_bytes().replace(b"test-project", b"racing-project"))
+            return definition
+
+        def diagnose_then_write(*args, **kwargs):
+            lines = diagnostics(*args, **kwargs)
+            if race:
+                write_ghost_claim()
+            return lines
+
+        def events(*paths, **kwargs):
+            nonlocal now, race
+            opened.append(paths)
+            if len(opened) == 1:
+                race = True
+                yield {(cli_top.Change.modified, str(plan_file))}
+                race = False
+                assert updated_text not in self._panel_text(live_panels[-1])
+                yield set()
+                now = 2.0
+                yield set()
+
+        if racing_file == "plan":
+            monkeypatch.setattr(cli_top, "load_plan_definition", load_then_write)
+        else:
+            monkeypatch.setattr(cli_top, "_diagnostics", diagnose_then_write)
+        monkeypatch.setattr(cli_top, "_monotonic", lambda: now)
+        monkeypatch.setattr(cli_top, "watch", events)
+        cli_top.run_top(plan_file)
+
+        assert len(live_panels) == 3
+        output = self._panel_text(live_panels[-1])
+        assert updated_text in output and "! File watcher missed updates" in output
 
     def test_top_quit_key_sets_stop_event(self) -> None:
         import vectl.cli_top as cli_top

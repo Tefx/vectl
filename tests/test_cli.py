@@ -1340,6 +1340,84 @@ class TestTop:
         monkeypatch.setattr(cli_top, "out", Console(file=StringIO(), width=80, height=24))
         return panels
 
+    @pytest.mark.parametrize("width,bar_width", [(80, 10), (64, 4), (44, 4)])
+    def test_phase_progress_aligns_visible_rows(self, width: int, bar_width: int) -> None:
+        import re
+
+        from rich.cells import cell_len
+
+        from vectl.cli_top import _build_top_phase_table
+
+        cases = [
+            (PhaseStatus.DONE, "✓ done", 19, 19),
+            (PhaseStatus.DONE, "✓ done", 7, 7),
+            (PhaseStatus.IN_PROGRESS, "▶ active", 6, 11),
+            (PhaseStatus.PENDING, "○ pending", 0, 1),
+            (PhaseStatus.LOCKED, "■ locked", 0, 2),
+        ]
+        plan = Plan(
+            project="alignment",
+            phases=[
+                Phase(
+                    id=f"p{i}",
+                    name=f"Phase {i}",
+                    status=status,
+                    steps=[
+                        Step(
+                            id=f"p{i}s{j}",
+                            name="Work",
+                            status=StepStatus.DONE if j < done else StepStatus.PENDING,
+                        )
+                        for j in range(total)
+                    ],
+                )
+                for i, (status, _, done, total) in enumerate(cases)
+            ],
+        )
+        table = _build_top_phase_table(plan, len(cases), terminal_width=width).unwrap()
+        lines = self._panel_text(table, width).splitlines()
+        rows = [line for line in lines if re.search(r"\bp\d+\b", line)]
+        assert len(rows) == len(cases)
+        bar_starts, bar_ends, label_starts = set(), set(), set()
+        for row, (_, label, done, total) in zip(rows, cases, strict=True):
+            bar = re.search(r"[█░]+", row)
+            assert bar is not None
+            assert cell_len(bar.group()) == bar_width
+            bar_starts.add(cell_len(row[: bar.start()]))
+            bar_ends.add(cell_len(row[: bar.end()]))
+            assert row[bar.end() :].split()[0] == f"{done}/{total}"
+            if width >= 56:
+                label_starts.add(cell_len(row[: row.index(label)]))
+            else:
+                assert label not in row
+        assert len(bar_starts) == len(bar_ends) == 1
+        if width >= 56:
+            assert len(label_starts) == 1
+
+    def test_compact_progress_width_ignores_unused_labels_and_folded_counts(self) -> None:
+        from vectl.cli_top import _build_top_phase_table
+
+        plan = Plan(
+            project="compact-alignment",
+            phases=[
+                Phase(
+                    id=f"p{i}",
+                    name=f"Phase {i}",
+                    status=PhaseStatus.DONE,
+                    steps=[
+                        Step(id=f"p{i}s{j}", name="Work", status=StepStatus.DONE)
+                        for j in range(total)
+                    ],
+                )
+                for i, total in enumerate((12, 2, 1, 3))
+            ],
+        )
+        table = _build_top_phase_table(plan, 3, terminal_width=64).unwrap()
+        output = self._panel_text(table, 64)
+        assert "2 completed phases" in output
+        assert "✓ done ████ 1/1" in output
+        assert "✓ done ████ 3/3" in output
+
     @pytest.mark.parametrize("width,columns", [(36, 2), (42, 2), (56, 3), (76, 3), (80, 4)])
     def test_phase_table_width_tiers(self, width: int, columns: int) -> None:
         from vectl.cli_top import _build_top_phase_table

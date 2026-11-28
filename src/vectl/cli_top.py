@@ -52,6 +52,12 @@ _TOP_WATCHER_RECREATE_COOLDOWN_SECONDS = 30.0
 _TOP_RELOAD_ERROR = "Last reload failed; keeping previous view and retrying."
 _TOP_FIXED_ROW_ALLOWANCE = 14
 _TOP_MIN_PHASE_ROWS = 1
+_PHASE_PROGRESS_LABELS = {
+    PhaseStatus.DONE: ("✓ done", "green"),
+    PhaseStatus.IN_PROGRESS: ("▶ active", "blue"),
+    PhaseStatus.PENDING: ("○ pending", "yellow"),
+    PhaseStatus.LOCKED: ("■ locked", "red"),
+}
 
 
 class _BorderlessPanel(Panel):
@@ -235,24 +241,25 @@ def _visible_phase_indices(plan: Plan, max_phase_rows: int) -> Result[set[int], 
     return Success(visible)
 
 
-# @shell_orchestration: compact status/progress cell belongs to the live CLI table.
-def _phase_progress_cell(phase: Phase, *, terminal_width: int = 80) -> Result[Text, str]:
-    total = len(phase.steps)
+def _phase_step_counts(phase: Phase) -> Result[tuple[int, int], str]:
     done = sum(1 for step in phase.steps if step.status in (StepStatus.DONE, StepStatus.SKIPPED))
+    return Success((done, len(phase.steps)))
+
+
+# @shell_orchestration: compact status/progress cell belongs to the live CLI table.
+def _phase_progress_cell(
+    phase: Phase, *, terminal_width: int = 80, label_width: int = 0, count_width: int = 0
+) -> Result[Text, str]:
+    done, total = _phase_step_counts(phase).unwrap()
     ratio = done / total if total else (1.0 if phase.status == PhaseStatus.DONE else 0.0)
     bar_width = 10 if terminal_width >= 80 else (4 if terminal_width >= 40 else 0)
     filled = round(ratio * bar_width)
-    labels = {
-        PhaseStatus.DONE: ("✓ done", "green"),
-        PhaseStatus.IN_PROGRESS: ("▶ active", "blue"),
-        PhaseStatus.PENDING: ("○ pending", "yellow"),
-        PhaseStatus.LOCKED: ("■ locked", "red"),
-    }
-    label, style = labels[phase.status]
-    cell = Text(f"{label} " if terminal_width >= 56 else "", style=style)
+    label, style = _PHASE_PROGRESS_LABELS[phase.status]
+    cell = Text(f"{label.ljust(label_width)} " if terminal_width >= 56 else "", style=style)
     cell.append("█" * filled, style=style)
     cell.append("░" * (bar_width - filled), style="dim")
-    cell.append(f"{' ' if bar_width else ''}{done}/{total}", style="dim")
+    count_text = f"{done}/{total}".rjust(count_width)
+    cell.append(f"{' ' if bar_width else ''}{count_text}", style="dim")
     return Success(cell)
 
 
@@ -285,12 +292,15 @@ def _build_top_phase_table(
         table.add_column("Depends On", no_wrap=True, overflow="ellipsis", ratio=3)
 
     visible = _visible_phase_indices(plan, max_phase_rows).unwrap()
-    symbols = {
-        PhaseStatus.LOCKED: "■",
-        PhaseStatus.PENDING: "○",
-        PhaseStatus.IN_PROGRESS: "▶",
-        PhaseStatus.DONE: "✓",
-    }
+    label_width = count_width = 0
+    for index in visible:
+        phase = plan.phases[index]
+        if not narrow:
+            label, _ = _PHASE_PROGRESS_LABELS[phase.status]
+            label_width = max(label_width, len(label))
+        done, total = _phase_step_counts(phase).unwrap()
+        count_width = max(count_width, len(f"{done}/{total}"))
+
     index = 0
     while index < len(plan.phases):
         phase = plan.phases[index]
@@ -318,7 +328,10 @@ def _build_top_phase_table(
                 cells.append("")
             table.add_row(*cells)
             continue
-        primary = f"{symbols[phase.status]} {phase.id} {phase.name}" if narrow else phase.id
+        primary = phase.id
+        if narrow:
+            label, _ = _PHASE_PROGRESS_LABELS[phase.status]
+            primary = f"{label[0]} {phase.id} {phase.name}"
         cells = [Text(primary, no_wrap=True, overflow="ellipsis")]
         if not narrow:
             cells.append(Text(phase.name, no_wrap=True, overflow="ellipsis"))
@@ -326,6 +339,8 @@ def _build_top_phase_table(
             _phase_progress_cell(
                 phase,
                 terminal_width=terminal_width,
+                label_width=label_width,
+                count_width=count_width,
             ).unwrap()
         )
         if wide:
